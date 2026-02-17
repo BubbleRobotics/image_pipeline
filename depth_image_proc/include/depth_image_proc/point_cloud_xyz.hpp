@@ -44,6 +44,7 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_msgs/msg/float32.hpp>
 #include <depth_image_proc/conversions.hpp>
 
 #include <sensor_msgs/point_cloud2_iterator.hpp>
@@ -69,10 +70,14 @@ private:
 
   // Parameters
   double invalid_depth_;
+  float min_z_percentile_;
+  float min_z_min_range_m_;
+  float min_z_max_range_m_;
 
   // Publications
   std::mutex connect_mutex_;
   rclcpp::Publisher<PointCloud2>::SharedPtr pub_point_cloud_;
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr pub_min_z_;
 
   image_geometry::PinholeCameraModel model_;
 

@@ -34,6 +34,10 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 #include "depth_image_proc/visibility.h"
 #include "image_geometry/pinhole_camera_model.hpp"
@@ -50,6 +54,51 @@
 namespace depth_image_proc
 {
 
+template<typename T>
+bool computeDepthPercentile(
+  const sensor_msgs::msg::Image::ConstSharedPtr & depth_msg,
+  float percentile,
+  float min_range_m,
+  float max_range_m,
+  float & percentile_depth)
+{
+  std::vector<float> valid_depths;
+  valid_depths.reserve(static_cast<size_t>(depth_msg->height) * depth_msg->width / 4);
+
+  const T * depth_row = reinterpret_cast<const T *>(&depth_msg->data[0]);
+  const uint32_t row_step = depth_msg->step / sizeof(T);
+  for (uint32_t v = 0; v < depth_msg->height; ++v, depth_row += row_step) {
+    for (uint32_t u = 0; u < depth_msg->width; ++u) {
+      const T depth = depth_row[u];
+      if (!DepthTraits<T>::valid(depth)) {
+        continue;
+      }
+      const float depth_m = DepthTraits<T>::toMeters(depth);
+      if (!std::isfinite(depth_m) || depth_m < min_range_m || depth_m > max_range_m) {
+        continue;
+      }
+      valid_depths.push_back(depth_m);
+    }
+  }
+
+  if (valid_depths.empty()) {
+    return false;
+  }
+
+  float clamped_percentile = percentile;
+  if (clamped_percentile < 0.0f) {
+    clamped_percentile = 0.0f;
+  } else if (clamped_percentile > 100.0f) {
+    clamped_percentile = 100.0f;
+  }
+
+  const size_t idx = static_cast<size_t>(
+    std::round((clamped_percentile / 100.0f) * static_cast<float>(valid_depths.size() - 1)));
+  std::nth_element(valid_depths.begin(), valid_depths.begin() + idx, valid_depths.end());
+  percentile_depth = valid_depths[idx];
+  return true;
+}
+
 PointCloudXyzNode::PointCloudXyzNode(const rclcpp::NodeOptions & options)
 : Node("PointCloudXyzNode", options)
 {
@@ -61,14 +110,21 @@ PointCloudXyzNode::PointCloudXyzNode(const rclcpp::NodeOptions & options)
 
   // values used for invalid points for pcd conversion
   invalid_depth_ = this->declare_parameter<double>("invalid_depth", 0.0);
+  min_z_percentile_ = this->declare_parameter<double>("min_z_percentile", 5.0);
+  min_z_min_range_m_ = this->declare_parameter<double>("min_z_min_range_m", 0.0);
+  min_z_max_range_m_ = this->declare_parameter<double>("min_z_max_range_m", 20.0);
 
   // Create publisher with connect callback
   rclcpp::PublisherOptions pub_options;
-  pub_options.event_callbacks.matched_callback =
+  const auto connect_cb =
     [this](rclcpp::MatchedInfo & s)
     {
       std::lock_guard<std::mutex> lock(connect_mutex_);
-      if (s.current_count == 0) {
+      (void)s;
+      const bool has_cloud_subscribers =
+        pub_point_cloud_ && pub_point_cloud_->get_subscription_count() > 0;
+      const bool has_min_z_subscribers = pub_min_z_ && pub_min_z_->get_subscription_count() > 0;
+      if (!has_cloud_subscribers && !has_min_z_subscribers) {
         sub_depth_.shutdown();
       } else if (!sub_depth_) {
         // For compressed topics to remap appropriately, we need to pass a
@@ -93,9 +149,12 @@ PointCloudXyzNode::PointCloudXyzNode(const rclcpp::NodeOptions & options)
           qos_profile);
       }
     };
+  pub_options.event_callbacks.matched_callback = connect_cb;
 
   // Allow overriding QoS settings (history, depth, reliability)
   pub_options.qos_overriding_options = rclcpp::QosOverridingOptions::with_default_policies();
+  pub_min_z_ =
+    create_publisher<std_msgs::msg::Float32>("min_distance", rclcpp::SystemDefaultsQoS(), pub_options);
   pub_point_cloud_ =
     create_publisher<PointCloud2>("points", rclcpp::SystemDefaultsQoS(), pub_options);
 }
@@ -104,6 +163,21 @@ void PointCloudXyzNode::depthCb(
   const Image::ConstSharedPtr & depth_msg,
   const CameraInfo::ConstSharedPtr & info_msg)
 {
+  float min_z_m = std::numeric_limits<float>::quiet_NaN();
+  bool has_min_z = false;
+  if (depth_msg->encoding == enc::TYPE_16UC1 || depth_msg->encoding == enc::MONO16) {
+    has_min_z = computeDepthPercentile<uint16_t>(
+      depth_msg, min_z_percentile_, min_z_min_range_m_, min_z_max_range_m_, min_z_m);
+  } else if (depth_msg->encoding == enc::TYPE_32FC1) {
+    has_min_z = computeDepthPercentile<float>(
+      depth_msg, min_z_percentile_, min_z_min_range_m_, min_z_max_range_m_, min_z_m);
+  }
+  if (has_min_z) {
+    std_msgs::msg::Float32 min_z_msg;
+    min_z_msg.data = min_z_m;
+    pub_min_z_->publish(min_z_msg);
+  }
+
   const PointCloud2::SharedPtr cloud_msg = std::make_shared<PointCloud2>();
   cloud_msg->header = depth_msg->header;
   cloud_msg->height = depth_msg->height;
